@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.22 — 2026-12-01
+
+- The optional `xlsx` peer accepts the patched SheetJS builds (`>=0.18.5`, previously `^0.18.5`). The npm registry copy of `xlsx` is frozen at 0.18.5, which carries high-severity advisories; the fixed 0.20.x builds ship from SheetJS's CDN and were rejected by npm's peer check. The install hint in the spreadsheet error and the docs now point at the CDN tarball.
+
 ## 0.1.21 — 2026-11-30
 
 - Telegram accepts files and photos. A document or photo (with or without a caption) is downloaded, parsed, and stored like an API upload, and the run starts with the caption plus an attachment manifest. Previously any message without text, including a captioned photo, was dropped with no reply, no log line, and no event. Documents need `read_attachment`; strangers' files are never downloaded.
