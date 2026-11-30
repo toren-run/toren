@@ -3,7 +3,7 @@ import { timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { extname, join, normalize, resolve } from "node:path";
 import {
-  createApiKey, createPool, createSchedule, deleteSchedule, effectiveEvents, fileManifest, foldRunStream,
+  createApiKey, createPool, createSchedule, deleteSchedule, effectiveEvents, fileManifest, foldRunStream, isImage,
   cancelRun, followRun, runUsage, getSession, listApiKeys, listPendingApprovals, listSchedules, listSessions, PgFiles, resolveApproval,
   revokeApiKey, SessionBusyError, sendSessionMessage, setScheduleEnabled, startRun, startSession,
   verifyApiKey,
@@ -281,8 +281,11 @@ export function createApiServer(depsIn: TickDeps | Record<string, TickDeps>, cfg
           if (!f) return { error: `no uploaded file with id ${String(id)} — upload via POST /files first` };
           found.push(f);
         }
+        const docs = found.filter((f) => !isImage(f.mediaType));
         const canRead = Object.values(deps.agents).some((a) => a.tools.some((t) => t.name === "read_attachment"));
-        if (!canRead) return { error: 'this agent cannot read files — add "builtin_tools: [read_attachment]" to its agent.yaml' };
+        if (docs.length && !canRead) return { error: 'this agent cannot read files — add "builtin_tools: [read_attachment]" to its agent.yaml' };
+        const canSee = Object.values(deps.agents).some((a) => a.vision !== false);
+        if (docs.length < found.length && !canSee) return { error: "this agent's model does not take images (vision: false in its agent.yaml)" };
         return { manifest: fileManifest(found) };
       };
 

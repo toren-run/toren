@@ -37,7 +37,11 @@ export interface ToolCtx {
   /** Env values declared in agent.yaml `env:` — never raw process.env. */
   env: Record<string, string>;
   /** Attached-file access for the read_file builtin; wired by the runtime. */
-  files?: { get(id: string): Promise<{ id: string; name: string; pages: string[] } | null> };
+  files?: {
+    get(id: string): Promise<{ id: string; name: string; pages: string[] } | null>;
+    /** Raw bytes; the loop uses it to put image attachments into user turns. */
+    getData?(id: string): Promise<{ name: string; mediaType: string; data: Buffer } | null>;
+  };
   /** Durable per-run workspace execution for the bash builtin; wired by the runtime. */
   sandbox?: SandboxExec;
   /** Background named-process runs for the run_process/check_run builtins; wired by the runtime. */

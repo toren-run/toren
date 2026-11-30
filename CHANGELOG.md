@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Telegram accepts files and photos. A document or photo (with or without a caption) is downloaded, parsed, and stored like an API upload, and the run starts with the caption plus an attachment manifest. Previously any message without text, including a captioned photo, was dropped with no reply, no log line, and no event. Documents need `read_attachment`; strangers' files are never downloaded.
+- Vision: images are a new content block. Image attachments (from Telegram, `POST /files`, or `--file`) go straight into the model's user turn and map to each provider's native shape (Anthropic image blocks, OpenAI `image_url` / `input_image` parts, Bedrock Converse images). The loop fetches them from the file store each tick, so resumed runs rebuild identical requests; turns without images are byte-identical to before, so existing runs replay unchanged. `vision: false` in agent.yaml declares a model that cannot take images.
+- The Telegram bot never goes silent on a paired sender: voice, video, stickers, unsupported file types, oversized files (15 MB documents, 5 MB images, 20 MB Telegram cap), and documents sent to an agent without `read_attachment` each get a one-line reason and start no run. Groups and strangers stay quiet as before.
+- `parseFile` accepts JPEG, PNG, GIF, and WebP; the attachment manifest now names the right tool (`read_attachment`, not `read_file`).
+
 ## 0.1.20 — 2026-09-06
 
 - Per-tool budgets: `defineTool` accepts `timeoutMs` (a handler past its budget returns a timeout error the model sees; the run keeps its accounting) and `maxAttempts` (crash-window re-runs of the same call are capped; past the cap the call fails closed with an error result instead of running again). Same declaration model as `effects`, `idempotency`, `approval`: the runtime owns the hard deadline and final cancel, the tool owns how fast it gives up. Suggested on the launch thread.

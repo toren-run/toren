@@ -1,6 +1,7 @@
 import type { z } from "zod";
 import { canonicalDigest } from "./digest.js";
 import { effectiveEvents, FACT_TYPES, inCut, invalidationCuts } from "./fold.js";
+import { imageIdsIn } from "./files.js";
 import { ev, type NewEvent, type RecordedEvent, type StreamId } from "./events.js";
 import { needsApproval, toolSpecs, type ToolDefAny } from "./tools.js";
 import type { ChatMessage, ContentBlock, ModelProvider, ModelRequest, ModelResponse } from "./model.js";
@@ -38,6 +39,8 @@ export interface AgentSpec {
   env?: Record<string, string>;
   /** Model context window in tokens; drives compaction. Defaults per provider; unset for mock disables compaction. */
   contextWindow?: number;
+  /** agent.yaml `vision: false`: the model cannot take images, so image attachments become a short text note instead of image blocks. Default: vision on. */
+  vision?: boolean;
 }
 
 /** Provider defaults; agent.yaml `contextWindow:` overrides. mock/ gets none, so tests never compact by surprise. */
@@ -182,10 +185,25 @@ async function runTaskLoopImpl(args: TaskLoopArgs): Promise<TaskLoopResult> {
     }
   }
 
+  /** A user turn: the text, preceded by any image attachments its manifest names. */
+  function userTurn(text: string): ChatMessage {
+    const ids = imageIdsIn(text);
+    if (ids.length === 0) return { role: "user", content: [{ type: "text", text }] };
+    const blocks: ContentBlock[] = [];
+    for (const id of ids) {
+      const img = images.get(id);
+      if (agent.vision === false) blocks.push({ type: "text", text: `[image ${id} omitted: this agent's model does not take images]` });
+      else if (img) blocks.push({ type: "image", mediaType: img.mediaType, dataBase64: img.dataBase64 });
+      else blocks.push({ type: "text", text: `[image ${id} unavailable: not in the file store]` });
+    }
+    blocks.push({ type: "text", text });
+    return { role: "user", content: blocks };
+  }
+
   function absorbFact(e: RecordedEvent): void {
     const text = String(e.payload.text ?? "");
     if (e.type === "InputRequested" && text) messages.push({ role: "assistant", content: [{ type: "text", text }] });
-    else if (e.type === "UserMessage" && text) messages.push({ role: "user", content: [{ type: "text", text }] });
+    else if (e.type === "UserMessage" && text) messages.push(userTurn(text));
     pendingChars += text.length;
   }
 
@@ -255,7 +273,18 @@ async function runTaskLoopImpl(args: TaskLoopArgs): Promise<TaskLoopResult> {
   }
   await append([ev("TaskStarted", { attempt })]);
 
-  const messages: ChatMessage[] = [{ role: "user", content: [{ type: "text", text: args.input }] }];
+  // Image attachments: every user turn that carries an image manifest gets the
+  // image itself as a content block. Fetched once per tick from the file store,
+  // so replay rebuilds byte-identical requests (and identical digests). Turns
+  // with no image manifest are untouched, so older runs replay exactly as before.
+  const images = new Map<string, { mediaType: string; dataBase64: string } | null>();
+  const imageTexts = [args.input, ...raw.filter((e) => e.type === "UserMessage").map((e) => String(e.payload.text ?? ""))];
+  for (const id of new Set(imageTexts.flatMap(imageIdsIn))) {
+    const f = await args.files?.getData?.(id).catch(() => null);
+    images.set(id, f ? { mediaType: f.mediaType, dataBase64: f.data.toString("base64") } : null);
+  }
+
+  const messages: ChatMessage[] = [userTurn(args.input)];
   const specs = toolSpecs(agent.tools);
   const system = args.sessionMode
     ? agent.system + SESSION_PREAMBLE + (CHANNEL_PRIMERS[args.channel ?? ""] ?? "")
@@ -586,7 +615,7 @@ async function runTaskLoopImpl(args: TaskLoopArgs): Promise<TaskLoopResult> {
         await append([ev("TaskCompleted", { result: text })]);
         return { status: "completed", output: text };
       }
-      messages.push({ role: "user", content: [{ type: "text", text: String(userMsg.payload.text ?? "") }] });
+      messages.push(userTurn(String(userMsg.payload.text ?? "")));
       pendingChars += String(userMsg.payload.text ?? "").length;
       steps = 0; // each user turn gets a fresh step budget
       continue;

@@ -39,6 +39,8 @@ interface AgentYaml {
   /** For OpenAI reasoning models: "none" | "low" | "medium" | "high". gpt-5.6+ need it to use tools. */
   reasoning_effort?: string;
   contextWindow?: number;
+  /** false when the model cannot take images; image attachments become a text note and channels refuse photos politely. */
+  vision?: boolean;
   env?: {
     required?: string[];
     optional?: Record<string, string>;
@@ -155,6 +157,7 @@ async function loadAgentSpec(dir: string, where: string, missing: string[]): Pro
       maxSteps: yaml.limits?.maxStepsPerTask ?? 50,
       ...(yaml.limits?.maxAttemptsPerTask ? { maxTaskAttempts: yaml.limits.maxAttemptsPerTask } : {}),
       ...(yaml.limits?.maxWallClockMin ? { maxWallClockMin: yaml.limits.maxWallClockMin } : {}),
+      ...(yaml.vision === false ? { vision: false } : {}),
       ...(yaml.reasoning_effort ? { reasoningEffort: yaml.reasoning_effort } : {}),
       ...(yaml.contextWindow ? { contextWindow: yaml.contextWindow } : {}),
       env: resolveEnv(env, where, missing),

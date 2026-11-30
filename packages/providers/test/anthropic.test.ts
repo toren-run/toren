@@ -57,3 +57,14 @@ test.skipIf(!process.env.ANTHROPIC_API_KEY)("live smoke: one-line completion", a
   });
   expect(r.content.some((b) => b.type === "text" && b.text.length > 0)).toBe(true);
 });
+
+test("image blocks map to native base64 image blocks, ahead of the text", () => {
+  const p = toAnthropicParams({
+    model: "anthropic/claude-opus-5", system: "", maxTokens: 100, tools: [],
+    messages: [{ role: "user", content: [{ type: "image", mediaType: "image/png", dataBase64: "iVBO" }, { type: "text", text: "what is this" }] }],
+  });
+  expect(p.messages[0]!.content).toEqual([
+    { type: "image", source: { type: "base64", media_type: "image/png", data: "iVBO" } },
+    { type: "text", text: "what is this" },
+  ]);
+});

@@ -1,6 +1,6 @@
 /**
  * Upload-time file parsing: bytes in, pages of plain text out. Parsing happens
- * exactly once here; agents consume the pages through the read_file builtin,
+ * exactly once here; agents consume the pages through the read_attachment builtin,
  * so a resumed run replays recorded reads and never re-parses.
  */
 
@@ -11,6 +11,20 @@ const TEXT_TYPES: Record<string, string> = {
   txt: "text/plain", md: "text/markdown", csv: "text/csv", json: "application/json",
   yaml: "text/yaml", yml: "text/yaml", html: "text/html", xml: "text/xml", log: "text/plain",
 };
+
+/** Providers cap a single image around 5 MB; larger photos are refused at upload, not at model-call time. */
+export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+
+const IMAGE_EXT: Record<string, string> = { jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", gif: "image/gif", webp: "image/webp" };
+
+/** Image media type from magic bytes (preferred) or the extension; null if not an image. */
+export function sniffImage(name: string, data: Buffer): string | null {
+  if (data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return "image/jpeg";
+  if (data.subarray(0, 4).toString("hex") === "89504e47") return "image/png";
+  if (data.subarray(0, 4).toString("latin1") === "GIF8") return "image/gif";
+  if (data.subarray(0, 4).toString("latin1") === "RIFF" && data.subarray(8, 12).toString("latin1") === "WEBP") return "image/webp";
+  return IMAGE_EXT[(name.split(".").at(-1) ?? "").toLowerCase()] ?? null;
+}
 
 export function paginate(text: string): string[] {
   const clean = text.replace(/\r\n/g, "\n").trim();
@@ -23,6 +37,13 @@ export function paginate(text: string): string[] {
 export async function parseFile(name: string, data: Buffer): Promise<{ mediaType: string; pages: string[] }> {
   if (data.length > MAX_FILE_BYTES) throw new Error(`file too large (${data.length} bytes; max ${MAX_FILE_BYTES})`);
   const ext = (name.split(".").at(-1) ?? "").toLowerCase();
+
+  // Images carry no text pages: the loop puts them into the user turn itself.
+  const image = sniffImage(name, data);
+  if (image) {
+    if (data.length > MAX_IMAGE_BYTES) throw new Error(`image too large (${(data.length / 1048576).toFixed(1)} MB; max 5 MB)`);
+    return { mediaType: image, pages: [] };
+  }
 
   if (ext === "pdf" || data.subarray(0, 5).toString("latin1") === "%PDF-") {
     const { default: pdfParse } = await import("pdf-parse");
@@ -54,7 +75,7 @@ export async function parseFile(name: string, data: Buffer): Promise<{ mediaType
   const text = data.toString("utf8");
   const junk = [...text.slice(0, 2000)].filter((c) => c === "�").length;
   if (junk > 5) {
-    throw new Error(`unsupported file type ".${ext}" — supported: pdf, docx, xlsx, and text formats (${Object.keys(TEXT_TYPES).join(", ")})`);
+    throw new Error(`unsupported file type ".${ext}" — supported: pdf, docx, xlsx, images (jpg, png, gif, webp), and text formats (${Object.keys(TEXT_TYPES).join(", ")})`);
   }
   return { mediaType: "text/plain", pages: paginate(text) };
 }

@@ -24,6 +24,7 @@ function toConverseContent(m: ChatMessage): ConverseContent[] {
     if (b.type === "text") out.push({ text: b.text });
     else if (b.type === "toolUse") out.push({ toolUse: { toolUseId: b.id, name: b.name, input: b.input as never } });
     else if (b.type === "toolResult") out.push({ toolResult: { toolUseId: b.toolUseId, content: [{ text: b.content }], ...(b.isError ? { status: "error" as const } : {}) } });
+    else if (b.type === "image") out.push({ image: { format: b.mediaType.replace("image/", "") as "jpeg" | "png" | "gif" | "webp", source: { bytes: Buffer.from(b.dataBase64, "base64") } } });
   }
   return out;
 }

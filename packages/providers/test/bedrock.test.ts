@@ -42,3 +42,13 @@ test("fromConverseResponse maps content, stop reasons, and usage", () => {
   const filtered = fromConverseResponse({ stopReason: "content_filtered", output: { message: { role: "assistant", content: [] } }, usage: {} } as never);
   expect(filtered.stopReason).toBe("refusal");
 });
+
+test("image blocks map to Converse image blocks with raw bytes", () => {
+  const p = toConverseParams({
+    model: "bedrock/us.anthropic.claude-opus-5-v1:0", system: "", maxTokens: 100, tools: [],
+    messages: [{ role: "user", content: [{ type: "image", mediaType: "image/webp", dataBase64: Buffer.from("hello").toString("base64") }, { type: "text", text: "look" }] }],
+  });
+  const block = (p.messages![0]!.content as unknown as { image: { format: string; source: { bytes: Buffer } } }[])[0]!;
+  expect(block.image.format).toBe("webp");
+  expect(Buffer.from(block.image.source.bytes).toString()).toBe("hello");
+});

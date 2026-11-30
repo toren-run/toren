@@ -11,6 +11,7 @@ limits:
   maxWallClockMin: 240     # opt-in wall-clock budget: a task run older than this fails with a timeout
                            # class. Parked time counts; sessions are exempt (conversations live for days)
 contextWindow: 200000      # tokens; defaults per provider (anthropic 200k, openai 128k). Drives compaction
+vision: false              # only for models that cannot take images: photos and image attachments are refused politely
 builtin_tools: [web_search]      # standalone tools; see the Tools docs
 sandbox:                   # true, or a block: gives the agent a computer (bash + file tools)
   image: node:22-slim      # docker image (local backend) or E2B template (cloud backend)

@@ -30,6 +30,11 @@ function toSdkBlock(b: ContentBlock): SdkContentBlockParam {
       return { type: "tool_use", id: b.id, name: b.name, input: b.input };
     case "toolResult":
       return { type: "tool_result", tool_use_id: b.toolUseId, content: b.content, ...(b.isError ? { is_error: true } : {}) };
+    case "image":
+      return {
+        type: "image",
+        source: { type: "base64", media_type: b.mediaType as "image/jpeg" | "image/png" | "image/gif" | "image/webp", data: b.dataBase64 },
+      };
   }
 }
 

@@ -3,7 +3,9 @@ export interface ToolSpec { name: string; description: string; inputSchema: Reco
 export type ContentBlock =
   | { type: "text"; text: string }
   | { type: "toolUse"; id: string; name: string; input: unknown }
-  | { type: "toolResult"; toolUseId: string; content: string; isError?: boolean };
+  | { type: "toolResult"; toolUseId: string; content: string; isError?: boolean }
+  /** An image in a user turn (vision). Built by the loop from image attachments; providers map it to their native shape. */
+  | { type: "image"; mediaType: string; dataBase64: string };
 
 export interface ChatMessage { role: "user" | "assistant"; content: ContentBlock[] }
 

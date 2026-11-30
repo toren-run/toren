@@ -1,6 +1,6 @@
 # File parsing
 
-Hand your agents files, not just strings: PDF, Word (docx), Excel (xlsx), and any text format (markdown, CSV, JSON, YAML, HTML, logs). Files are parsed to plain text exactly once at upload, stored by content hash, and read by agents page by page, so a 200-page PDF never detonates a context window.
+Hand your agents files, not just strings: PDF, Word (docx), Excel (xlsx), any text format (markdown, CSV, JSON, YAML, HTML, logs), and images (JPEG, PNG, GIF, WebP). Files are parsed to plain text exactly once at upload, stored by content hash, and read by agents page by page, so a 200-page PDF never detonates a context window.
 
 ## Upload, attach, read
 
@@ -30,7 +30,9 @@ model: anthropic/claude-sonnet-5
 builtin_tools: [read_attachment]
 ```
 
-Attaching a file to an agent that lacks `read_attachment` is a clear 400 at the API, never a silent no-op. The typed client wraps the whole flow: `client.uploadFile({name, data})`, then `files: [...]` on `startRun`, `startSession`, and `sendSessionMessage`.
+Attaching a document to an agent that lacks `read_attachment` is a clear 400 at the API, never a silent no-op.
+
+**Images** need no tool: the manifest marks them `(file_id: …, image)` and the runtime puts the image itself into the model's user turn, so the model simply sees it. Each provider gets its native shape (Anthropic image blocks, OpenAI image parts, Bedrock Converse images). The image is fetched from the file store on every tick, so a resumed run rebuilds the identical request. If the agent's model cannot take images, set `vision: false` in its agent.yaml: image attachments then become a short text note, and the API refuses them with a 400 rather than letting the provider fail the run. The typed client wraps the whole flow: `client.uploadFile({name, data})`, then `files: [...]` on `startRun`, `startSession`, and `sendSessionMessage`.
 
 ## Durability
 

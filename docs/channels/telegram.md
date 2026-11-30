@@ -61,7 +61,18 @@ Just send a message: it continues your open conversation, or starts one. The bot
 
 When the agent hits a gated tool (sandbox `bash` defaults to requiring approval), the bot sends the pending call into the conversation — tool name and arguments — and waits. Reply `/approve` or `/deny`, with an optional comment the agent will see. The run parks at zero compute while it waits, and the approval is recorded in the event log like everything else, so a resumed run never re-asks. No more choosing between sandboxes and `approval: never` on this channel.
 
-## Files arrive as files
+## Send it files and photos
+
+Send the bot a document or a photo, with or without a caption, and the agent gets it. The caption becomes the message (a captionless send arrives as `[sent a file: name.pdf]` or `[sent a photo]`), and the file is parsed and stored exactly as an [API upload](../tools/file-parsing.md) would be:
+
+- **Documents** (PDF, Word, Excel, text formats) arrive as a manifest line the agent pages through with `read_attachment`, so give the agent that builtin: `builtin_tools: [read_attachment]`.
+- **Photos** go straight into the model's view as an image, no tool call needed. Models that cannot take images are declared with `vision: false` in agent.yaml; their bots answer photos with a plain refusal instead of failing the run.
+
+The bot never goes quiet on a paired sender: a voice note, a video, a sticker, an unsupported file type, a file over the size limit, or a document sent to an agent without `read_attachment` each gets a one-line reply saying why, and no run starts. Strangers' files are never downloaded, and observed groups stay silent as always.
+
+Limits: 15 MB per document, 5 MB per image (providers cap images there), and Telegram itself refuses bot downloads over 20 MB.
+
+## Files go back out as files
 
 An agent with a sandbox can hand its work over with the built-in `send_to_channel` tool: the file lands in the chat as a photo (images) or a document (everything else), with an optional caption. Delivery goes through a durable outbox, so a worker crash mid-upload re-sends rather than losing the file. If a run has no bound chat, the tool tells the model so in plain words instead of letting it invent a download link.
 

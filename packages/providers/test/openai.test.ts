@@ -135,3 +135,25 @@ test("the provider routes by reasoning effort: real effort uses /v1/responses, n
   expect(usesResponsesApi({ reasoningEffort: "none" } as never)).toBe(false);
   expect(usesResponsesApi({} as never)).toBe(false);
 });
+
+test("images: chat turns become content parts with a data URL; text-only turns stay plain strings", async () => {
+  const { toResponsesParams } = await import("../src/openai.js");
+  const req = {
+    model: "openai/gpt-5.6", system: "", maxTokens: 100, tools: [],
+    messages: [
+      { role: "user" as const, content: [{ type: "text" as const, text: "plain" }] },
+      { role: "user" as const, content: [{ type: "image" as const, mediaType: "image/jpeg", dataBase64: "/9j/" }, { type: "text" as const, text: "and this?" }] },
+    ],
+  };
+  const chat = toOpenAIParams(req);
+  expect(chat.messages[0]).toEqual({ role: "user", content: "plain" });
+  expect(chat.messages[1]).toEqual({
+    role: "user",
+    content: [{ type: "image_url", image_url: { url: "data:image/jpeg;base64,/9j/" } }, { type: "text", text: "and this?" }],
+  });
+  const resp = toResponsesParams({ ...req, reasoningEffort: "low" });
+  expect(resp.input[1]).toEqual({
+    role: "user",
+    content: [{ type: "input_image", image_url: "data:image/jpeg;base64,/9j/", detail: "auto" }, { type: "input_text", text: "and this?" }],
+  });
+});

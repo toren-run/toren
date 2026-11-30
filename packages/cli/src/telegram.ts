@@ -1,9 +1,10 @@
 import { randomBytes } from "node:crypto";
 import type pg from "pg";
 import {
-  getSession, listPendingApprovals, resolveApproval, sendSessionMessage, SessionBusyError, startSession,
-  type TickDeps,
+  fileManifest, getSession, isImage, listPendingApprovals, PgFiles, resolveApproval, sendSessionMessage, SessionBusyError, startSession,
+  type StoredFile, type TickDeps,
 } from "@toren-run/core";
+import { MAX_FILE_BYTES, MAX_IMAGE_BYTES, parseFile } from "./files.js";
 
 /**
  * Telegram channel: a bot DM is a session. Deny-by-default — a stranger who
@@ -99,8 +100,8 @@ interface TgMessage {
   chat?: { id: number; type?: string; title?: string };
   text?: string;
   caption?: string;
-  photo?: { file_id: string }[];
-  document?: { file_id: string };
+  photo?: { file_id: string; file_size?: number }[];
+  document?: { file_id: string; file_name?: string; mime_type?: string; file_size?: number };
   voice?: { file_id: string };
   video?: { file_id: string };
   sticker?: { file_id: string };
@@ -397,16 +398,24 @@ export class TelegramChannel {
 
   private async handleMessage(msg: NonNullable<TgUpdate["message"]>): Promise<void> {
     const from = msg.from?.id, chat = msg.chat?.id;
-    const text = (msg.text ?? "").trim();
-    if (!from || !chat || !text) return;
+    if (!from || !chat) return;
+    const media = mediaOf(msg);
+    // A photo or document's words live in its caption, not its text.
+    const text = (msg.text ?? msg.caption ?? "").trim();
+    const isPrivate = msg.chat?.type === undefined || msg.chat.type === "private";
     const say = (t: string) => this.sendText(chat, t);
 
     // In group chats, an unpaired sender gets silence, not a pairing prompt:
     // most group members are bystanders, and prompting them is spam (and burns
     // any bot meant to be quiet). Pairing happens in DMs.
-    if (msg.chat?.type !== undefined && msg.chat.type !== "private" && !(await this.isAllowed(from))) return;
+    if (!isPrivate && !(await this.isAllowed(from))) return;
 
     if (!(await this.isAllowed(from))) {
+      // Media from an unpaired sender is never downloaded; only plain text can carry an invite code.
+      if (media || !text) {
+        await say("This bot is private. Send a one-time invite code to pair (ask the operator to run: toren channels telegram invite).");
+        return;
+      }
       const redeemed = await this.opts.pool.query(
         "UPDATE toren_control.telegram_invites SET used_by = $2 WHERE code = $1 AND bot_key = $3 AND used_by IS NULL RETURNING code",
         [text, from, this.botKey],
@@ -423,21 +432,34 @@ export class TelegramChannel {
       return;
     }
 
-    if (text.startsWith("/")) return this.handleCommand(chat, text, say);
+    // Never silent: a paired sender whose message we will not run hears why.
+    // (Groups stay quiet for these: joins, pins and other service messages carry no text.)
+    if (!text && !media) {
+      if (isPrivate) await say("I can read text, documents, and photos. That kind of message isn't supported yet.");
+      return;
+    }
 
-    const agents = Object.keys(this.opts.byAgent);
+    if (!media && text.startsWith("/")) return this.handleCommand(chat, text, say);
+
     const b = (await this.getBinding(chat)) ?? { agent: this.opts.defaultAgent, runId: null as string | null, lastSeq: 0 };
     if (!this.opts.byAgent[b.agent]) b.agent = this.opts.defaultAgent;
     const deps = this.opts.byAgent[b.agent]!;
 
+    let message = text;
+    if (media) {
+      const attached = await this.ingestMedia(msg, media, deps, say);
+      if (!attached) return; // ingestMedia already told the sender why
+      message = (text || attached.fallback) + fileManifest([attached.file]);
+    }
+
     if (!b.runId) {
-      const runId = await startSession(deps, { agent: b.agent, message: text, channel: "telegram" });
+      const runId = await startSession(deps, { agent: b.agent, message, channel: "telegram" });
       await this.putBinding(chat, b.agent, runId);
       await this.typing(chat);
       return;
     }
     try {
-      await sendSessionMessage(deps, b.runId, { text, channel: "telegram" });
+      await sendSessionMessage(deps, b.runId, { text: message, channel: "telegram" });
       await this.typing(chat);
     } catch (e) {
       if (e instanceof SessionBusyError) {
@@ -445,11 +467,76 @@ export class TelegramChannel {
         return;
       }
       // Session ended underneath the chat — start fresh with this message.
-      const runId = await startSession(deps, { agent: b.agent, message: text, channel: "telegram" });
+      const runId = await startSession(deps, { agent: b.agent, message, channel: "telegram" });
       await this.putBinding(chat, b.agent, runId);
       await this.typing(chat);
-      void agents;
     }
+  }
+
+  /**
+   * Inbound file or photo → the deployment's file store. Returns the stored
+   * file and a fallback line for captionless sends, or null after telling the
+   * sender why it was refused. Documents need the agent's read_attachment tool;
+   * photos need a model that takes images. Nothing is downloaded until both the
+   * agent's capability and Telegram's declared size allow it.
+   */
+  private async ingestMedia(
+    msg: TgMessage,
+    [kind, fileId]: [string, string],
+    deps: TickDeps,
+    say: (t: string) => Promise<unknown>,
+  ): Promise<{ file: StoredFile; fallback: string } | null> {
+    if (kind === "voice" || kind === "video" || kind === "sticker") {
+      await say(`I can't take ${kind === "voice" ? "voice messages" : `${kind}s`} yet. Send text or a document.`);
+      return null;
+    }
+    const specs = Object.values(deps.agents);
+    const canRead = specs.some((a) => a.tools.some((t) => t.name === "read_attachment"));
+    const canSee = specs.some((a) => a.vision !== false);
+    const refuse = async (image: boolean): Promise<boolean> => {
+      if (image && !canSee) { await say("This agent's model can't see images. Send text or a document instead."); return true; }
+      if (!image && !canRead) { await say("This agent cannot read files yet."); return true; }
+      return false;
+    };
+
+    const declaredImage = kind === "photo" || (msg.document?.mime_type ?? "").startsWith("image/");
+    if (await refuse(declaredImage)) return null;
+
+    const limit = declaredImage ? MAX_IMAGE_BYTES : MAX_FILE_BYTES;
+    const tooBig = (bytes?: number) => say(`That file is too large${bytes ? ` (${(bytes / 1048576).toFixed(1)} MB)` : ""}. The limit is ${Math.round(limit / 1048576)} MB.`);
+    const declared = msg.document?.file_size ?? (kind === "photo" ? msg.photo?.at(-1)?.file_size : undefined);
+    if (declared && declared > limit) { await tooBig(declared); return null; }
+
+    let data: Buffer;
+    try {
+      const info = await this.api<{ file_path?: string; file_size?: number }>("getFile", { file_id: fileId });
+      if (info.file_size && info.file_size > limit) { await tooBig(info.file_size); return null; }
+      if (!info.file_path) throw new Error("telegram returned no file_path");
+      const res = await (this.opts.fetchImpl ?? fetch)(`https://api.telegram.org/file/bot${this.opts.botToken}/${info.file_path}`);
+      if (!res.ok) throw new Error(`download failed (HTTP ${res.status})`);
+      data = Buffer.from(await res.arrayBuffer());
+    } catch (e) {
+      // Telegram's Bot API refuses downloads over 20 MB with "file is too big".
+      if (e instanceof TelegramApiError && /too big/i.test(e.message)) { await tooBig(); return null; }
+      this.noteError("inbound file download", e);
+      await say("I couldn't download that file from Telegram. Try sending it again.");
+      return null;
+    }
+
+    const name = msg.document?.file_name ?? (kind === "photo" ? `photo_${msg.message_id}.jpg` : `file_${msg.message_id}`);
+    let parsed: { mediaType: string; pages: string[] };
+    try {
+      parsed = await parseFile(name, data);
+    } catch (e) {
+      await say(`I couldn't read ${name}: ${e instanceof Error ? e.message : String(e)}`);
+      return null;
+    }
+    // The bytes can disagree with what Telegram declared (a PDF sent as "image/png").
+    if (isImage(parsed.mediaType) !== declaredImage && (await refuse(isImage(parsed.mediaType)))) return null;
+
+    const store = deps.files ?? new PgFiles(this.opts.pool);
+    const file = await store.put({ name, mediaType: parsed.mediaType, data, pages: parsed.pages });
+    return { file, fallback: isImage(file.mediaType) ? "[sent a photo]" : `[sent a file: ${name}]` };
   }
 
   private async handleCommand(chat: number, text: string, say: (t: string) => Promise<unknown>): Promise<void> {

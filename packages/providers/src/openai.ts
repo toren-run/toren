@@ -49,8 +49,10 @@ function toSdkMessages(messages: ChatMessage[]): SdkMessage[] {
       continue;
     }
     // user message: emit tool results first (they answer the preceding
-    // assistant tool_calls), then any plain text as a user message.
+    // assistant tool_calls), then any plain text as a user message. Images
+    // turn the content into parts; text-only turns stay a plain string.
     let text = "";
+    const imgs: Extract<ContentBlock, { type: "image" }>[] = [];
     for (const b of m.content) {
       if (b.type === "toolResult") {
         out.push({
@@ -60,9 +62,21 @@ function toSdkMessages(messages: ChatMessage[]): SdkMessage[] {
         });
       } else if (b.type === "text") {
         text += b.text;
+      } else if (b.type === "image") {
+        imgs.push(b);
       }
     }
-    if (text) out.push({ role: "user", content: text });
+    if (imgs.length) {
+      out.push({
+        role: "user",
+        content: [
+          ...imgs.map((i) => ({ type: "image_url" as const, image_url: { url: `data:${i.mediaType};base64,${i.dataBase64}` } })),
+          ...(text ? [{ type: "text" as const, text }] : []),
+        ],
+      });
+    } else if (text) {
+      out.push({ role: "user", content: text });
+    }
   }
   return out;
 }
@@ -144,11 +158,21 @@ export function toResponsesParams(req: ModelRequest): OpenAI.Responses.ResponseC
       continue;
     }
     let text = "";
+    const imgs: Extract<ContentBlock, { type: "image" }>[] = [];
     for (const b of m.content) {
       if (b.type === "toolResult") input.push({ type: "function_call_output", call_id: b.toolUseId, output: b.isError ? `ERROR: ${b.content}` : b.content });
       else if (b.type === "text") text += b.text;
+      else if (b.type === "image") imgs.push(b);
     }
-    if (text) input.push({ role: "user", content: [{ type: "input_text", text }] });
+    if (text || imgs.length) {
+      input.push({
+        role: "user",
+        content: [
+          ...imgs.map((i) => ({ type: "input_image" as const, image_url: `data:${i.mediaType};base64,${i.dataBase64}`, detail: "auto" as const })),
+          ...(text ? [{ type: "input_text" as const, text }] : []),
+        ],
+      });
+    }
   }
   return {
     model: req.model.replace(/^openai\//, ""),
