@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.21 — 2026-11-30
 
 - Telegram accepts files and photos. A document or photo (with or without a caption) is downloaded, parsed, and stored like an API upload, and the run starts with the caption plus an attachment manifest. Previously any message without text, including a captioned photo, was dropped with no reply, no log line, and no event. Documents need `read_attachment`; strangers' files are never downloaded.
 - Vision: images are a new content block. Image attachments (from Telegram, `POST /files`, or `--file`) go straight into the model's user turn and map to each provider's native shape (Anthropic image blocks, OpenAI `image_url` / `input_image` parts, Bedrock Converse images). The loop fetches them from the file store each tick, so resumed runs rebuild identical requests; turns without images are byte-identical to before, so existing runs replay unchanged. `vision: false` in agent.yaml declares a model that cannot take images.
