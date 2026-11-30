@@ -1,6 +1,6 @@
 {
   "name": "toren-run",
-  "version": "0.1.21",
+  "version": "0.1.22",
   "type": "module",
   "bin": {
     "toren": "./bin/toren.js"
@@ -70,7 +70,7 @@
     }
   },
   "peerDependencies": {
-    "xlsx": "^0.18.5"
+    "xlsx": ">=0.18.5"
   },
   "peerDependenciesMeta": {
     "xlsx": {

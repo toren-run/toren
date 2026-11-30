@@ -61,7 +61,8 @@ export async function parseFile(name: string, data: Buffer): Promise<{ mediaType
     // Optional peer: SheetJS carries upstream npm-audit advisories, so a fresh
     // install stays clean and spreadsheet users opt in explicitly.
     const XLSX = await import("xlsx").catch(() => {
-      throw new Error('spreadsheet parsing needs the optional "xlsx" package: npm install xlsx');
+      // The npm registry's xlsx is frozen at 0.18.5, which has known advisories; SheetJS ships fixed versions from its CDN.
+      throw new Error('spreadsheet parsing needs the optional "xlsx" package: npm install https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz');
     });
     const wb = XLSX.read(data, { type: "buffer" });
     const sheets = wb.SheetNames.map((n) => `## Sheet: ${n}\n${XLSX.utils.sheet_to_csv(wb.Sheets[n]!)}`);
