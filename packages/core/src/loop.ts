@@ -1,14 +1,34 @@
 import type { z } from "zod";
 import { canonicalDigest } from "./digest.js";
+import { classifyFailure, retryDelaySeconds, type FailureClass } from "./failures.js";
 import { effectiveEvents, FACT_TYPES, inCut, invalidationCuts } from "./fold.js";
 import { imageIdsIn } from "./files.js";
-import { ev, type NewEvent, type RecordedEvent, type StreamId } from "./events.js";
+import { ev, scrubNul, type NewEvent, type RecordedEvent, type StreamId } from "./events.js";
 import { needsApproval, toolSpecs, type ToolDefAny } from "./tools.js";
 import type { ChatMessage, ContentBlock, ModelProvider, ModelRequest, ModelResponse } from "./model.js";
 import type { PgStateStore } from "./store.js";
 import { withSpan } from "./tracing.js";
 
 export class TaskLeaseLostError extends Error {}
+
+/**
+ * A task attempt failed and was recorded (TaskAttemptFailed); the worker
+ * should retry after `delaySeconds`. Carries the class so the worker's log
+ * line and the run's error say why without anyone opening the event log.
+ */
+export class TaskRetryError extends Error {
+  constructor(message: string, readonly failureClass: FailureClass, readonly attempt: number, readonly delaySeconds: number) { super(message); }
+}
+
+/**
+ * The task's last attempt failed and its recorded backoff has not elapsed.
+ * Hints keep arriving (the sweep re-derives work every few seconds), so the
+ * backoff lives in the log, not in any one queue message: an early hint
+ * waits out the remainder instead of starting an attempt.
+ */
+export class TaskDeferredError extends Error {
+  constructor(readonly delaySeconds: number) { super(`backing off for ${delaySeconds.toFixed(1)}s after a failed attempt`); }
+}
 
 /**
  * Thrown instead of appending yet another StreamInvalidated when a stream has
@@ -41,6 +61,14 @@ export interface AgentSpec {
   contextWindow?: number;
   /** agent.yaml `vision: false`: the model cannot take images, so image attachments become a short text note instead of image blocks. Default: vision on. */
   vision?: boolean;
+  /**
+   * agent.yaml `prelude:` — one of this agent's tools that the runtime calls
+   * itself at the start of every turn. Its result is appended to the system
+   * prompt for that turn and recorded by value (PreludeResolved), so a
+   * changing document (a persona, a policy) reaches a running session on its
+   * next message while replay stays byte-identical.
+   */
+  prelude?: { tool: string; args?: Record<string, unknown> };
 }
 
 /** Provider defaults; agent.yaml `contextWindow:` overrides. mock/ gets none, so tests never compact by surprise. */
@@ -107,7 +135,7 @@ const WALK_TYPES = new Set([
   "ToolCallStarted", "ToolCallCompleted",
   "ApprovalRequested", "TaskCompleted",
   "InputRequested", "UserMessage",
-  "ContextCompacted",
+  "ContextCompacted", "PreludeResolved",
 ]);
 
 /** Layered onto the system prompt in session mode; constant, so replay digests stay stable. */
@@ -136,6 +164,11 @@ export const CHANNEL_PRIMERS: Record<string, string> = {
 /** How many times a given tool call has been started in this task's effective log (crash-window re-runs included). */
 export function countToolStarts(events: RecordedEvent[], toolUseId: string): number {
   return events.filter((e) => e.type === "ToolCallStarted" && e.payload.toolUseId === toolUseId).length;
+}
+
+/** The give-up error keeps the reason: the run's error column is overwritten with exactly this. */
+export function giveUpMessage(maxAttempts: number, lastFailure: string): string {
+  return `gave up after ${maxAttempts} attempts (limits.maxAttemptsPerTask); last failure: ${lastFailure}`;
 }
 
 export async function runTaskLoop(args: TaskLoopArgs): Promise<TaskLoopResult> {
@@ -235,27 +268,42 @@ async function runTaskLoopImpl(args: TaskLoopArgs): Promise<TaskLoopResult> {
     invalidated = true;
   }
 
-  // Attempt = fault count, not TaskStarted count. Session tasks append
-  // TaskStarted per conversation turn and approval wakes, and neither is a
-  // failure — counting raw starts made maxAttemptsPerTask a conversation-
-  // length cap (field report 2026-08-27: a 5-attempt poison-pill silently
-  // killed every 6-turn conversation). A start is a retry only when the
-  // previous cycle ended with no clean marker: no completion, no parking
-  // for input, no parking for approval. Crashed or thrown ticks leave none.
+  // Attempt = position in the current streak of faulted cycles, not a
+  // TaskStarted count. Session tasks append TaskStarted per conversation turn
+  // and approval wakes, and neither is a failure — counting raw starts made
+  // maxAttemptsPerTask a conversation-length cap (field report 2026-08-27). A
+  // start is a retry only when the previous cycle ended with no clean marker:
+  // no completion, no parking for input, no parking for approval. A clean
+  // marker ends the streak, so a months-old session's crashed turns from
+  // September do not count against today's turn (field report 2026-12-14).
   let attempt = 1;
+  let lastFailure: RecordedEvent | undefined;
+  let lastStartSeq = 0;
   {
     let sawStart = false, cleanSinceStart = true;
     for (const e of raw) {
       if (e.type === "TaskStarted") {
-        if (sawStart && !cleanSinceStart) attempt += 1;
+        attempt = sawStart && !cleanSinceStart ? attempt + 1 : 1;
         sawStart = true;
         cleanSinceStart = false;
+        lastStartSeq = e.seq;
       } else if (e.type === "TaskCompleted" || e.type === "InputRequested" || e.type === "ApprovalRequested") {
         cleanSinceStart = true;
+        lastFailure = undefined;
+      } else if (e.type === "TaskAttemptFailed") {
+        lastFailure = e;
       }
     }
-    if (sawStart && !cleanSinceStart) attempt += 1; // the tick about to start resumes a dirty cycle
+    attempt = sawStart && !cleanSinceStart ? attempt + 1 : 1; // the tick about to start resumes a dirty cycle
   }
+
+  // Recorded backoff: the last attempt failed and asked for a pause that has
+  // not elapsed. No TaskStarted, no provider call — just wait out the rest.
+  if (lastFailure && lastFailure.seq > lastStartSeq && typeof lastFailure.payload.retryAt === "string") {
+    const waitMs = Date.parse(lastFailure.payload.retryAt) - Date.now();
+    if (waitMs > 50) throw new TaskDeferredError(waitMs / 1000);
+  }
+
   // The wall-clock budget, checked in the same place as the attempts cap
   // (design credit: a reader on the launch thread). The run started the clock;
   // the runtime kills it; the timeout surfaces as an ordinary failure, so
@@ -267,8 +315,11 @@ async function runTaskLoopImpl(args: TaskLoopArgs): Promise<TaskLoopResult> {
     return { status: "failed", error };
   }
   if (agent.maxTaskAttempts && attempt > agent.maxTaskAttempts) {
-    const error = `gave up after ${agent.maxTaskAttempts} attempts (limits.maxAttemptsPerTask); the run's recorded error holds the last failure reason`;
-    await append([ev("TaskFailed", { error, willRetry: false })]);
+    // Reached only when attempts died without recording a failure (a killed
+    // worker); a recorded failure gives up at the moment it happens, below.
+    const last = lastFailure ? String(lastFailure.payload.error ?? "") : "none recorded (the worker died mid-attempt)";
+    const error = giveUpMessage(agent.maxTaskAttempts, last);
+    await append([ev("TaskFailed", { error, willRetry: false, failureClass: lastFailure?.payload.failureClass ?? "crash" })]);
     return { status: "failed", error };
   }
   await append([ev("TaskStarted", { attempt })]);
@@ -286,10 +337,18 @@ async function runTaskLoopImpl(args: TaskLoopArgs): Promise<TaskLoopResult> {
 
   const messages: ChatMessage[] = [userTurn(args.input)];
   const specs = toolSpecs(agent.tools);
-  const system = args.sessionMode
+  const baseSystem = args.sessionMode
     ? agent.system + SESSION_PREAMBLE + (CHANNEL_PRIMERS[args.channel ?? ""] ?? "")
     : agent.system;
+  /** This turn's prelude text (agent.yaml `prelude:`), replayed by value; empty when none applies. */
+  let prelude = "";
+  const system = (): string => (prelude ? `${baseSystem}\n\n${prelude}` : baseSystem);
   let steps = 0;
+  // Per-tick accounting for TaskAttemptFailed: how many provider requests
+  // this attempt sent, and which recorded step was in flight when it threw.
+  let providerCalls = 0;
+  /** The model call this attempt is on. `answered`: the provider replied (tokens paid) and recording the reply is what failed. */
+  let inFlight: { stepId: string; answered: boolean } | undefined;
 
   // ---- context pressure: exact usage from the previous model call plus a
   // chars/3 bound on what we appended since. Deterministic on replay because
@@ -333,24 +392,37 @@ async function runTaskLoopImpl(args: TaskLoopArgs): Promise<TaskLoopResult> {
         response = completed.payload.response as ModelResponse; // replayed — zero tokens spent
         ptr += 2;
       } else {
-        // Crash window: call was issued but the response never landed. Re-issue (at-least-once).
+        // Crash window: call was issued but the response never landed. Re-issue
+        // (at-least-once), and say so in the log: without this a resumed call
+        // reuses the open LlmCallStarted and 200 retries leave no trace of
+        // whether the provider was hit 200 times or never (field report 2026-12-14).
         ptr += 1;
+        const stepId = String(next.payload.stepId);
+        await append([ev("LlmCallReissued", { stepId, attempt })]);
+        inFlight = { stepId, answered: false };
+        providerCalls += 1;
         response = await withSpan("toren.llm", { "gen_ai.request.model": request.model }, async (span) => {
-          const r = await provider.complete(request);
+          const r = scrubNul(await provider.complete(request));
           if (r.usage) span.setAttributes({ "gen_ai.usage.input_tokens": r.usage.inputTokens, "gen_ai.usage.output_tokens": r.usage.outputTokens });
           return r;
         });
+        inFlight = { stepId, answered: true };
         await append([ev("LlmCallCompleted", { stepId: next.payload.stepId, response, usage: response.usage })]);
+        inFlight = undefined;
       }
     } else {
       const stepId = `s${head + 1}`;
       await append([ev("LlmCallStarted", { stepId, requestDigest: canonicalDigest(request), model: request.model })]);
+      inFlight = { stepId, answered: false };
+      providerCalls += 1;
       response = await withSpan("toren.llm", { "gen_ai.request.model": request.model }, async (span) => {
-          const r = await provider.complete(request);
+          const r = scrubNul(await provider.complete(request));
           if (r.usage) span.setAttributes({ "gen_ai.usage.input_tokens": r.usage.inputTokens, "gen_ai.usage.output_tokens": r.usage.outputTokens });
           return r;
         });
+      inFlight = { stepId, answered: true };
       await append([ev("LlmCallCompleted", { stepId, response, usage: response.usage })]);
+      inFlight = undefined;
     }
     if (response.usage) {
       lastUsage = response.usage;
@@ -488,6 +560,7 @@ async function runTaskLoopImpl(args: TaskLoopArgs): Promise<TaskLoopResult> {
       result = `tool error: ${e instanceof Error ? e.message : String(e)}`;
       isError = true;
     }
+    result = scrubNul(String(result ?? ""));
     await append([ev("ToolCallCompleted", { stepId, toolUseId: tu.id, result, isError })]);
     return { type: "toolResult", toolUseId: tu.id, content: result, ...(isError ? { isError } : {}) };
   }
@@ -554,91 +627,173 @@ async function runTaskLoopImpl(args: TaskLoopArgs): Promise<TaskLoopResult> {
     return executeToolLive(def, tu);
   }
 
-  while (true) {
-    if (++steps > agent.maxSteps) {
-      const error = "maxSteps exceeded";
-      await append([ev("TaskFailed", { error, willRetry: false })]);
-      return { status: "failed", error };
+  /** Runs the prelude tool the way the model would, minus the model. */
+  async function callPrelude(p: NonNullable<AgentSpec["prelude"]>): Promise<string> {
+    const def = agent.tools.find((t) => t.name === p.tool);
+    if (!def) throw new Error(`prelude tool "${p.tool}" is not one of this agent's tools`);
+    try {
+      const parsed = def.input.parse(p.args ?? {});
+      const run = () => withSpan("toren.prelude", { "toren.tool.name": def.name }, () =>
+        def.handler(parsed, { runId, taskId, toolUseId: `prelude-${head + 1}`, env: agent.env ?? {}, files: args.files, sandbox: args.sandbox, processes: args.processes, agentCalls: args.agentCalls, channels: args.channels }));
+      const ms = def.timeoutMs ?? 30_000;
+      const text = await Promise.race([run(), new Promise<string>((_, rej) => setTimeout(() => rej(new Error(`timed out after ${ms}ms`)), ms).unref?.())]);
+      return scrubNul(String(text ?? "").trim());
+    } catch (e) {
+      throw new Error(`prelude ${p.tool} failed: ${e instanceof Error ? e.message : String(e)}`);
     }
+  }
 
-    await maybeCompact();
-
-    const response = await recordedLlmCall(() => ({
-      model: agent.model, system, messages: [...messages], tools: specs, maxTokens: agent.maxTokens,
-      ...(agent.reasoningEffort ? { reasoningEffort: agent.reasoningEffort } : {}),
-    }));
-
-    messages.push({ role: "assistant", content: response.content });
-
-    if (response.stopReason === "toolUse") {
-      const toolUses = response.content.filter((b): b is ToolUseBlock => b.type === "toolUse");
-      const results: ContentBlock[] = [];
-      for (const tu of toolUses) {
-        const r = await execTool(tu);
-        if (r === "PARKED") return { status: "waitingApproval" };
-        results.push(r);
-      }
-      messages.push({ role: "user", content: results });
-      pendingChars += JSON.stringify(results).length;
-      continue;
-    }
-
-    if (response.stopReason === "refusal") {
-      const error = "model refused the request";
-      await append([ev("TaskFailed", { error, willRetry: false })]);
-      return { status: "failed", error };
-    }
-
-    // endTurn / maxTokens → final output
-    const text = response.content
-      .filter((b): b is Extract<ContentBlock, { type: "text" }> => b.type === "text")
-      .map((b) => b.text).join("\n");
-
-    if (args.sessionMode) {
-      // Turn boundary: park awaiting the user (or consume their recorded reply and go again).
-      const recInput = peek();
-      if (recInput?.type === "InputRequested") {
-        ptr += 1;
-      } else {
-        await append([ev("InputRequested", { text })]);
-        return { status: "awaitingInput" };
-      }
-      const userMsg = peek();
-      if (userMsg?.type !== "UserMessage") return { status: "awaitingInput" };
+  /**
+   * Turn start: settle this turn's prelude. A recorded PreludeResolved here
+   * replays by value. Recorded history with no prelude at this point (turns
+   * from before the prelude was configured) replays as it ran, so adding a
+   * prelude never re-pays old turns. Only at the live frontier does the tool run.
+   */
+  async function resolvePrelude(): Promise<void> {
+    drainVoidedFacts();
+    const next = peek();
+    if (next?.type === "PreludeResolved") {
       ptr += 1;
-      if (userMsg.payload.close) {
-        const recordedClose = peek();
-        if (recordedClose?.type === "TaskCompleted") {
-          ptr += 1;
-          return { status: "completed", output: String(recordedClose.payload.result ?? "") };
-        }
-        await append([ev("TaskCompleted", { result: text })]);
-        return { status: "completed", output: text };
-      }
-      messages.push(userTurn(String(userMsg.payload.text ?? "")));
-      pendingChars += String(userMsg.payload.text ?? "").length;
-      steps = 0; // each user turn gets a fresh step budget
-      continue;
+      if (!next.payload.unchanged) prelude = String(next.payload.text ?? "");
+      return;
     }
+    if (next || !agent.prelude) {
+      prelude = "";
+      return;
+    }
+    const text = await callPrelude(agent.prelude);
+    // Same text as the turn before: record a marker, not another copy of the document.
+    await append([ev("PreludeResolved", text && text === prelude ? { tool: agent.prelude.tool, unchanged: true } : { tool: agent.prelude.tool, text })]);
+    prelude = text;
+  }
 
-    if (agent.outputSchema) {
-      try {
-        agent.outputSchema.parse(JSON.parse(text));
-      } catch (e) {
-        messages.push({
-          role: "user",
-          content: [{ type: "text", text: `Your final answer failed output validation: ${e instanceof Error ? e.message : String(e)}. Reply with a corrected final answer only.` }],
-        });
+  /**
+   * One failed attempt, recorded where the stream itself explains it: what
+   * failed, its class, how many provider requests it sent, and when the next
+   * attempt may start. Terminal classes and an exhausted attempt budget fail
+   * the task now, with the reason in the error, instead of retrying blind.
+   */
+  async function recordAttemptFailure(e: unknown): Promise<TaskLoopResult> {
+    if (e instanceof TaskLeaseLostError || e instanceof InvalidationStormError) throw e;
+    const f = classifyFailure(e);
+    const exhausted = Boolean(agent.maxTaskAttempts && attempt >= agent.maxTaskAttempts);
+    const giveUp = f.terminal || exhausted;
+    const delaySeconds = giveUp ? 0 : retryDelaySeconds(attempt, { retryAfterSeconds: f.retryAfterSeconds });
+    const failure = {
+      attempt, error: f.message, failureClass: f.failureClass,
+      ...(f.status !== undefined ? { status: f.status } : {}),
+      providerCalls,
+      ...(inFlight ? { stepId: inFlight.stepId, ...(inFlight.answered ? { providerAnswered: true } : {}) } : {}),
+      ...(giveUp ? {} : { retryInSeconds: Math.round(delaySeconds * 10) / 10, retryAt: new Date(Date.now() + delaySeconds * 1000).toISOString() }),
+    };
+    const error = f.terminal
+      ? `${f.failureClass}: ${f.message} (not retried: the same request would fail the same way)`
+      : giveUpMessage(agent.maxTaskAttempts!, f.message);
+    try {
+      await append([
+        ev("TaskAttemptFailed", failure),
+        ...(giveUp ? [ev("TaskFailed", { error, willRetry: false, failureClass: f.failureClass })] : []),
+      ]);
+    } catch {
+      // Could not record it (store down, or the failed append had landed and
+      // moved the head): surface the original error; the worker retries it.
+      throw e;
+    }
+    if (giveUp) return { status: "failed", error };
+    throw new TaskRetryError(f.message, f.failureClass, attempt, delaySeconds);
+  }
+
+  try {
+    await resolvePrelude();
+    while (true) {
+      if (++steps > agent.maxSteps) {
+        const error = "maxSteps exceeded";
+        await append([ev("TaskFailed", { error, willRetry: false })]);
+        return { status: "failed", error };
+      }
+
+      await maybeCompact();
+
+      const response = await recordedLlmCall(() => ({
+        model: agent.model, system: system(), messages: [...messages], tools: specs, maxTokens: agent.maxTokens,
+        ...(agent.reasoningEffort ? { reasoningEffort: agent.reasoningEffort } : {}),
+      }));
+
+      messages.push({ role: "assistant", content: response.content });
+
+      if (response.stopReason === "toolUse") {
+        const toolUses = response.content.filter((b): b is ToolUseBlock => b.type === "toolUse");
+        const results: ContentBlock[] = [];
+        for (const tu of toolUses) {
+          const r = await execTool(tu);
+          if (r === "PARKED") return { status: "waitingApproval" };
+          results.push(r);
+        }
+        messages.push({ role: "user", content: results });
+        pendingChars += JSON.stringify(results).length;
         continue;
       }
-    }
 
-    const recordedDone = peek();
-    if (recordedDone?.type === "TaskCompleted") {
-      ptr += 1;
-      return { status: "completed", output: String(recordedDone.payload.result ?? "") };
+      if (response.stopReason === "refusal") {
+        const error = "model refused the request";
+        await append([ev("TaskFailed", { error, willRetry: false })]);
+        return { status: "failed", error };
+      }
+
+      // endTurn / maxTokens → final output
+      const text = response.content
+        .filter((b): b is Extract<ContentBlock, { type: "text" }> => b.type === "text")
+        .map((b) => b.text).join("\n");
+
+      if (args.sessionMode) {
+        // Turn boundary: park awaiting the user (or consume their recorded reply and go again).
+        const recInput = peek();
+        if (recInput?.type === "InputRequested") {
+          ptr += 1;
+        } else {
+          await append([ev("InputRequested", { text })]);
+          return { status: "awaitingInput" };
+        }
+        const userMsg = peek();
+        if (userMsg?.type !== "UserMessage") return { status: "awaitingInput" };
+        ptr += 1;
+        if (userMsg.payload.close) {
+          const recordedClose = peek();
+          if (recordedClose?.type === "TaskCompleted") {
+            ptr += 1;
+            return { status: "completed", output: String(recordedClose.payload.result ?? "") };
+          }
+          await append([ev("TaskCompleted", { result: text })]);
+          return { status: "completed", output: text };
+        }
+        await resolvePrelude();
+        messages.push(userTurn(String(userMsg.payload.text ?? "")));
+        pendingChars += String(userMsg.payload.text ?? "").length;
+        steps = 0; // each user turn gets a fresh step budget
+        continue;
+      }
+
+      if (agent.outputSchema) {
+        try {
+          agent.outputSchema.parse(JSON.parse(text));
+        } catch (e) {
+          messages.push({
+            role: "user",
+            content: [{ type: "text", text: `Your final answer failed output validation: ${e instanceof Error ? e.message : String(e)}. Reply with a corrected final answer only.` }],
+          });
+          continue;
+        }
+      }
+
+      const recordedDone = peek();
+      if (recordedDone?.type === "TaskCompleted") {
+        ptr += 1;
+        return { status: "completed", output: String(recordedDone.payload.result ?? "") };
+      }
+      await append([ev("TaskCompleted", { result: text })]);
+      return { status: "completed", output: text };
     }
-    await append([ev("TaskCompleted", { result: text })]);
-    return { status: "completed", output: text };
+  } catch (e) {
+    return await recordAttemptFailure(e);
   }
 }

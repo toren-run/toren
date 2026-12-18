@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type pg from "pg";
+import { toJsonb } from "./events.js";
 
 /**
  * Deployment-wide file store: raw bytes plus parsed text, keyed by content
@@ -25,7 +26,7 @@ export class PgFiles {
     await this.pool.query(
       `INSERT INTO toren_control.files (id, name, media_type, bytes, pages, data)
        VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO NOTHING`,
-      [id, file.name, file.mediaType, file.data.length, JSON.stringify(file.pages), file.data],
+      [id, file.name, file.mediaType, file.data.length, toJsonb(file.pages), file.data],
     );
     return { id, name: file.name, mediaType: file.mediaType, bytes: file.data.length, pages: file.pages };
   }

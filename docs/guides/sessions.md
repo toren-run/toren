@@ -17,3 +17,24 @@ Every surface is a [channel](/channels/) over the same session protocol: the [co
 ## Lifecycle
 
 A session is `working` while the agent owns the turn, `awaiting_input` while you do, and `completed` once closed. Closing is explicit (`/end` in chat channels, `{"close": true}` over HTTP); until then the conversation stays open indefinitely at zero cost. Each turn gets a fresh step budget, so long conversations never starve against `maxSteps`.
+
+A session that nobody closes grows forever, and every turn carries its whole history to the model. Chat channels can end idle conversations for you: on Telegram, `telegram.session_max_idle_hours` starts a fresh session when the previous message is older than that ([details](/channels/telegram#fresh-conversations-after-silence)).
+
+## A prompt that changes: preludes
+
+`instructions.md` is fixed for the life of a session, by design: replay verifies every recorded model call against the exact request that produced it, so the system prompt cannot shift under a running conversation. Some instructions do need to shift. A persona document someone edits, a policy that changes weekly, today's date.
+
+A prelude handles that. Name one of the agent's tools, and the runtime calls it itself when each turn starts:
+
+```yaml
+prelude: read_soul        # or { tool: read_soul, args: { section: tone } }
+```
+
+What the tool returns is appended to the system prompt for that turn and recorded in the log as `PreludeResolved`. Three things follow:
+
+- **An edit reaches a running conversation on its next message.** Nobody has to type `/new`, and the thread and its history survive.
+- **Replay stays exact.** A resumed turn uses the prelude it recorded, never a fresh read, so a crash between an edit and a retry cannot change what the model was shown. When the text matches the previous turn's, the log records a one-line marker instead of another copy of the document.
+- **Adding a prelude to a live session costs nothing extra.** Turns recorded before the prelude existed replay as they ran. Only the next turn onward carries it.
+
+The tool runs with the agent's env, like any tool call, and its `timeoutMs` applies (default 30 seconds). If it fails, the attempt fails and retries with backoff. A turn never goes out with half a prompt.
+

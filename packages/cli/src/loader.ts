@@ -25,6 +25,8 @@ export interface LoadedAgent {
   telegramGroupsMode?: "observe";
   /** agent.yaml telegram.observe.updates, validated. */
   telegramObserveUpdates?: ("message" | "edited_message" | "my_chat_member")[];
+  /** agent.yaml telegram.session_max_idle_hours: a chat message after this much silence starts a fresh session. */
+  telegramSessionMaxIdleHours?: number;
   /** Non-fatal loader findings worth an operator's eyes; printed at dev boot. */
   warnings?: string[];
   /** Root agent's sandbox settings with granted env resolved to values. */
@@ -41,6 +43,8 @@ interface AgentYaml {
   contextWindow?: number;
   /** false when the model cannot take images; image attachments become a text note and channels refuse photos politely. */
   vision?: boolean;
+  /** A tool the runtime calls at the start of every turn; its result joins the system prompt for that turn. A name, or { tool, args }. */
+  prelude?: string | { tool?: string; args?: Record<string, unknown> };
   env?: {
     required?: string[];
     optional?: Record<string, string>;
@@ -62,6 +66,8 @@ interface AgentYaml {
     groups?: "observe";
     /** Update kinds an observing bot records (default ["message"]): message, edited_message, my_chat_member. */
     observe?: { updates?: string[] };
+    /** A message after this many hours of silence closes the old session and starts a fresh one. Unset: sessions never expire. */
+    session_max_idle_hours?: number;
   };
 }
 
@@ -140,6 +146,16 @@ async function loadAgentSpec(dir: string, where: string, missing: string[]): Pro
       else tools.push(kit);
     }
   }
+  let prelude: AgentSpec["prelude"];
+  if (yaml.prelude !== undefined) {
+    const p = typeof yaml.prelude === "string" ? { tool: yaml.prelude } : yaml.prelude;
+    if (!p || typeof p.tool !== "string" || !p.tool) throw new Error(`${where}: prelude must name a tool (prelude: read_soul, or prelude: { tool: read_soul, args: {...} })`);
+    if (!tools.some((t) => t.name === p.tool)) {
+      throw new Error(`${where}: prelude tool "${p.tool}" is not one of this agent's tools (has: ${tools.map((t) => t.name).join(", ") || "none"})`);
+    }
+    if (p.args !== undefined && (typeof p.args !== "object" || p.args === null || Array.isArray(p.args))) throw new Error(`${where}: prelude.args must be a mapping`);
+    prelude = { tool: p.tool, ...(p.args ? { args: p.args } : {}) };
+  }
   const builtinEnv = (yaml.builtin_tools ?? []).flatMap((name) => BUILTIN_TOOL_ENV[name] ?? []);
   const env = {
     required: [...new Set([...(yaml.env?.required ?? []), ...builtinEnv, ...(sandbox?.env ?? [])])],
@@ -160,6 +176,7 @@ async function loadAgentSpec(dir: string, where: string, missing: string[]): Pro
       ...(yaml.vision === false ? { vision: false } : {}),
       ...(yaml.reasoning_effort ? { reasoningEffort: yaml.reasoning_effort } : {}),
       ...(yaml.contextWindow ? { contextWindow: yaml.contextWindow } : {}),
+      ...(prelude ? { prelude } : {}),
       env: resolveEnv(env, where, missing),
     },
   };
@@ -275,7 +292,11 @@ export async function loadAgentDir(dirRaw: string): Promise<LoadedAgent> {
     if (!OBSERVABLE.includes(kind)) throw new Error(`agent.yaml telegram.observe.updates: unknown kind "${String(kind)}" (known: ${OBSERVABLE.join(", ")})`);
   }
 
-  return { name, dir, agents, workflows, ...(defaultProcess ? { defaultProcess } : {}), ...(canCall.length ? { canCall } : {}), ...(root.yaml.agents?.accept_from?.length ? { acceptFrom: root.yaml.agents.accept_from } : {}), ...(telegramBotTokenEnv ? { telegramBotTokenEnv } : {}), ...(telegramGroupsMode ? { telegramGroupsMode } : {}), ...(telegramObserveUpdates ? { telegramObserveUpdates } : {}), ...(warnings.length ? { warnings } : {}), ...(sandbox ? { sandbox } : {}) };
+  const idle = root.yaml.telegram?.session_max_idle_hours;
+  if (idle !== undefined && !(typeof idle === "number" && idle > 0)) {
+    throw new Error(`agent.yaml telegram.session_max_idle_hours must be a positive number of hours (got ${JSON.stringify(idle)})`);
+  }
+  return { name, dir, agents, workflows, ...(defaultProcess ? { defaultProcess } : {}), ...(canCall.length ? { canCall } : {}), ...(root.yaml.agents?.accept_from?.length ? { acceptFrom: root.yaml.agents.accept_from } : {}), ...(telegramBotTokenEnv ? { telegramBotTokenEnv } : {}), ...(telegramGroupsMode ? { telegramGroupsMode } : {}), ...(telegramObserveUpdates ? { telegramObserveUpdates } : {}), ...(idle ? { telegramSessionMaxIdleHours: idle } : {}), ...(warnings.length ? { warnings } : {}), ...(sandbox ? { sandbox } : {}) };
 }
 
 export interface LoadedProject {

@@ -1,6 +1,6 @@
 import type pg from "pg";
 import { tx } from "./db.js";
-import type { NewEvent, RecordedEvent, StreamId } from "./events.js";
+import { toJsonb, type NewEvent, type RecordedEvent, type StreamId } from "./events.js";
 
 export type AppendResult =
   | { ok: true; lastSeq: number }
@@ -14,7 +14,7 @@ export class PgStateStore {
   async createRun(req: CreateRun): Promise<void> {
     await this.pool.query(
       `INSERT INTO ${this.schema}.runs (run_id, agent, input, code_hash, mode, process, channel) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-      [req.runId, req.agent, JSON.stringify(req.input ?? null), req.codeHash ?? null, req.mode ?? "task", req.process ?? "main", req.channel ?? null],
+      [req.runId, req.agent, toJsonb(req.input ?? null), req.codeHash ?? null, req.mode ?? "task", req.process ?? "main", req.channel ?? null],
     );
   }
 
@@ -37,8 +37,8 @@ export class PgStateStore {
       [
         runId,
         patch.status ?? null,
-        patch.output !== undefined ? JSON.stringify(patch.output) : null,
-        patch.error !== undefined ? JSON.stringify(patch.error) : null,
+        patch.output !== undefined ? toJsonb(patch.output) : null,
+        patch.error !== undefined ? toJsonb(patch.error) : null,
       ],
     );
   }
@@ -83,7 +83,7 @@ export class PgStateStore {
         seq += 1;
         await c.query(
           `INSERT INTO ${this.schema}.events (run_id, stream_id, seq, type, payload) VALUES ($1,$2,$3,$4,$5)`,
-          [runId, streamId, seq, e.type, JSON.stringify(e.payload)],
+          [runId, streamId, seq, e.type, toJsonb(e.payload)],
         );
       }
       return { ok: true as const, lastSeq: seq };

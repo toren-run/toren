@@ -15,6 +15,11 @@ export interface RunUsage {
   taskAttempts: number;
   /** Completed calls that later attempts replayed from the log instead of re-buying. */
   replayedCalls: number;
+  /** Attempts that threw and were recorded (TaskAttemptFailed), and the provider requests they sent. */
+  failedAttempts: number;
+  failedProviderCalls: number;
+  /** The most recent recorded failure, for "why did it stall" at a glance. */
+  lastFailure?: { error: string; failureClass: string; at: Date };
   /** Present only when every used model has a known price. USD. */
   estCostUsd?: number;
   replaySavingsUsd?: number;
@@ -49,7 +54,8 @@ export async function runUsage(store: PgStateStore, runId: string): Promise<RunU
 
   const table = prices();
   const models: RunUsage["models"] = {};
-  let totalCalls = 0, taskAttempts = 0, replayedCalls = 0;
+  let totalCalls = 0, taskAttempts = 0, replayedCalls = 0, failedAttempts = 0, failedProviderCalls = 0;
+  let lastFailure: RunUsage["lastFailure"];
   let cost = 0, savings = 0, priceable = true;
 
   for (const taskId of taskIds) {
@@ -62,6 +68,12 @@ export async function runUsage(store: PgStateStore, runId: string): Promise<RunU
         if (Number(e.payload.attempt ?? 1) > 1) {
           replayedCalls += completedSoFar;
           savings += costSoFar;
+        }
+      } else if (e.type === "TaskAttemptFailed") {
+        failedAttempts += 1;
+        failedProviderCalls += Number(e.payload.providerCalls ?? 0);
+        if (!lastFailure || e.recordedAt > lastFailure.at) {
+          lastFailure = { error: String(e.payload.error ?? ""), failureClass: String(e.payload.failureClass ?? ""), at: e.recordedAt };
         }
       } else if (e.type === "LlmCallStarted") {
         stepModel.set(String(e.payload.stepId), String(e.payload.model ?? ""));
@@ -87,7 +99,8 @@ export async function runUsage(store: PgStateStore, runId: string): Promise<RunU
   }
 
   return {
-    models, totalCalls, taskAttempts, replayedCalls,
+    models, totalCalls, taskAttempts, replayedCalls, failedAttempts, failedProviderCalls,
+    ...(lastFailure ? { lastFailure } : {}),
     ...(priceable && totalCalls > 0 ? { estCostUsd: cost, replaySavingsUsd: savings } : {}),
   };
 }

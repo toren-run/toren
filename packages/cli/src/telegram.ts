@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type pg from "pg";
 import {
-  fileManifest, getSession, isImage, listPendingApprovals, PgFiles, resolveApproval, sendSessionMessage, SessionBusyError, startSession,
+  fileManifest, getSession, isImage, sessionLastActivity, listPendingApprovals, PgFiles, resolveApproval, sendSessionMessage, SessionBusyError, startSession,
   type StoredFile, type TickDeps,
 } from "@toren-run/core";
 import { MAX_FILE_BYTES, MAX_IMAGE_BYTES, parseFile } from "./files.js";
@@ -155,6 +155,12 @@ export interface TelegramChannelOpts {
   groupsMode?: "observe";
   /** Which update kinds an observing bot records (default ["message"]). */
   observeUpdates?: ObservableUpdate[];
+  /**
+   * Per agent (agent.yaml telegram.session_max_idle_hours): a message arriving
+   * after this much silence closes the old session and starts a fresh one, so
+   * endless chat threads stop dragging months of context into every turn.
+   */
+  sessionMaxIdleHours?: Record<string, number>;
 }
 
 /** Live health of one bot's channel, exposed via /healthz. A dead poller must be distinguishable from a quiet one. */
@@ -452,6 +458,11 @@ export class TelegramChannel {
       message = (text || attached.fallback) + fileManifest([attached.file]);
     }
 
+    if (b.runId && (await this.idleExpired(b.agent, b.runId, deps))) {
+      await this.closeQuietly(b); // mid-turn (stuck) sessions are orphaned, as /new does
+      b.runId = null;
+    }
+
     if (!b.runId) {
       const runId = await startSession(deps, { agent: b.agent, message, channel: "telegram" });
       await this.putBinding(chat, b.agent, runId);
@@ -611,6 +622,14 @@ export class TelegramChannel {
       return;
     }
     await say(`Unknown command ${cmd}. Try /help.`);
+  }
+
+  /** True when the agent has a session expiry and this session's last activity is older than it. */
+  private async idleExpired(agent: string, runId: string, deps: TickDeps): Promise<boolean> {
+    const hours = this.opts.sessionMaxIdleHours?.[agent];
+    if (!hours) return false;
+    const last = await sessionLastActivity(deps.store, runId).catch(() => null);
+    return last !== null && Date.now() - last.getTime() > hours * 3_600_000;
   }
 
   /** Best-effort close when /new abandons an open session; mid-turn just orphans it. */

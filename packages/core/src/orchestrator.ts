@@ -116,6 +116,9 @@ async function tickImpl(deps: TickDeps, runId: string): Promise<TickResult> {
     // Absorb task terminal states into the run stream;
     // track parked tasks so waves don't re-nudge work waiting on a human.
     const parkedTasks = new Set<string>();
+    // A task whose last attempt failed (TaskAttemptFailed with no clean marker
+    // since) is retrying: the run keeps the worker's recorded reason until then.
+    let retrying = false;
     for (const w of folded.waves) {
       if (w.settled) continue;
       for (const t of w.tasks) {
@@ -132,11 +135,14 @@ async function tickImpl(deps: TickDeps, runId: string): Promise<TickResult> {
           const parkedOnApproval = taskEff.some((e) => e.type === "ApprovalRequested" && !resolved.has(String(e.payload.stepId)));
           // Sessions park at the turn boundary: an InputRequested with no
           // later UserMessage means the agent is waiting for a human.
-          let lastInputSeq = 0, lastUserSeq = 0;
+          let lastInputSeq = 0, lastUserSeq = 0, lastFailSeq = 0, lastCleanSeq = 0;
           for (const e of taskEff) {
             if (e.type === "InputRequested") lastInputSeq = e.seq;
             else if (e.type === "UserMessage") lastUserSeq = e.seq;
+            if (e.type === "TaskAttemptFailed") lastFailSeq = e.seq;
+            else if (e.type === "InputRequested" || e.type === "ApprovalRequested" || e.type === "TaskCompleted") lastCleanSeq = e.seq;
           }
+          if (lastFailSeq > lastCleanSeq) retrying = true;
           const parkedOnInput = lastInputSeq > 0 && lastUserSeq < lastInputSeq;
           if (parkedOnApproval || parkedOnInput) parkedTasks.add(t.taskId);
         }
@@ -166,8 +172,10 @@ async function tickImpl(deps: TickDeps, runId: string): Promise<TickResult> {
     } catch (e) {
       if (e instanceof WorkflowBlocked) {
         await flush();
-        // Parking cleanly is progress: a transient error recorded by a worker retry is stale now.
-        await deps.store.updateRun(runId, { status: "running", error: null });
+        // Parking cleanly is progress: a transient error recorded by a worker
+        // retry is stale now. A task still retrying is not parked cleanly —
+        // clearing its error every sweep hid the reason within seconds.
+        await deps.store.updateRun(runId, retrying ? { status: "running" } : { status: "running", error: null });
         return "blocked";
       }
       if (e instanceof RunLeaseLostError) throw e;

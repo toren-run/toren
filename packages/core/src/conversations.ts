@@ -51,6 +51,12 @@ async function foldSession(store: PgStateStore, runId: string) {
   return { run, eff, awaiting, head };
 }
 
+/** When the session last moved: its newest event (a message, a reply, a step). Null for unknown or empty sessions. */
+export async function sessionLastActivity(store: PgStateStore, runId: string): Promise<Date | null> {
+  const s = await foldSession(store, runId);
+  return s?.eff.at(-1)?.recordedAt ?? null;
+}
+
 export async function getSession(store: PgStateStore, runId: string): Promise<{
   runId: string; agent: string; state: SessionState; transcript: SessionTurn[];
 } | null> {

@@ -198,10 +198,15 @@ export async function cmdDev(dirs: string | string[], opts: { databaseUrl?: stri
     const allowedUsers = new Set(
       (process.env.TELEGRAM_ALLOWED_USERS ?? "").split(",").map((s) => parseInt(s.trim(), 10)).filter(Number.isFinite),
     );
+    // Per-agent session expiry, keyed by agent: the fleet bot spans agents, a dedicated bot one.
+    const sessionMaxIdleHours = Object.fromEntries(
+      Object.entries(rt.crews).flatMap(([name, loaded]) => (loaded.telegramSessionMaxIdleHours ? [[name, loaded.telegramSessionMaxIdleHours]] : [])),
+    );
     if (process.env.TELEGRAM_BOT_TOKEN) {
       // The operator's fleet bot: reaches every agent, botKey "default" so pre-existing pairings keep working.
       const tg = new TelegramChannel({
         botToken: process.env.TELEGRAM_BOT_TOKEN, byAgent: rt.byAgent, defaultAgent: names[0]!, pool: rt.pool, allowedUsers, log: io.out,
+        sessionMaxIdleHours,
       });
       tg.start();
       telegramChannels.push(tg);
@@ -218,6 +223,7 @@ export async function cmdDev(dirs: string | string[], opts: { databaseUrl?: stri
         pool: rt.pool, allowedUsers, botKey: `agent:${name}`, log: io.out,
         ...(loaded.telegramGroupsMode ? { groupsMode: loaded.telegramGroupsMode } : {}),
         ...(loaded.telegramObserveUpdates ? { observeUpdates: loaded.telegramObserveUpdates } : {}),
+        ...(loaded.telegramSessionMaxIdleHours ? { sessionMaxIdleHours: { [name]: loaded.telegramSessionMaxIdleHours } } : {}),
       });
       tg.start();
       telegramChannels.push(tg);
@@ -443,6 +449,10 @@ export async function cmdJobsShow(dir: string, runId: string, opts: { json?: boo
         io.out(`  resumes replayed ${usage.replayedCalls} completed call${usage.replayedCalls === 1 ? "" : "s"} from the log${saved}`);
       }
     }
+    if (usage.failedAttempts > 0) {
+      const last = usage.lastFailure ? `; last: [${usage.lastFailure.failureClass}] ${usage.lastFailure.error.slice(0, 160)}` : "";
+      io.out(`  failed attempts: ${usage.failedAttempts} (${usage.failedProviderCalls} provider request${usage.failedProviderCalls === 1 ? "" : "s"})${last}`);
+    }
     if (run.error != null) io.out(`  error: ${String(run.error)}${run.status === "running" ? "  (still retrying; toren jobs cancel to give up)" : ""}`);
     if (run.status === "completed") io.out(`  output: ${String(run.output)}`);
   } finally {
@@ -459,6 +469,9 @@ export function tailLine(e: { streamId: string; seq: number; type: string; paylo
     : e.type === "ToolCallStarted" ? String(e.payload.tool ?? "")
     : e.type === "TaskStarted" ? `attempt ${e.payload.attempt ?? 1}`
     : e.type === "TaskFailed" ? String(e.payload.error ?? "").slice(0, 120)
+    : e.type === "TaskAttemptFailed" ? `attempt ${e.payload.attempt ?? "?"} [${e.payload.failureClass ?? "?"}] ${String(e.payload.error ?? "").slice(0, 100)}${e.payload.retryInSeconds !== undefined ? ` (retry in ${e.payload.retryInSeconds}s)` : ""}`
+    : e.type === "LlmCallReissued" ? `${e.payload.stepId ?? ""} re-sent (attempt ${e.payload.attempt ?? "?"})`
+    : e.type === "PreludeResolved" ? `${e.payload.tool ?? ""} ${e.payload.unchanged ? "(unchanged)" : `(${String(e.payload.text ?? "").length} chars)`}`
     : e.type === "RunCompleted" ? String(e.payload.output ?? "").slice(0, 120)
     : e.type === "RunFailed" ? String(e.payload.error ?? "").slice(0, 120)
     : e.type === "InputRequested" ? String(e.payload.text ?? "").slice(0, 120)

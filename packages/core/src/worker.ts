@@ -1,12 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { InvalidationStormError, runTaskLoop, TaskLeaseLostError } from "./loop.js";
+import { retryDelaySeconds } from "./failures.js";
+import { InvalidationStormError, runTaskLoop, TaskDeferredError, TaskLeaseLostError, TaskRetryError } from "./loop.js";
 import { findTaskSpec, tick, type TickDeps } from "./orchestrator.js";
 import type { Delivery } from "./queue.js";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-/** Exponential backoff for task retries: 0.2s doubling per attempt, capped at 60s. */
-export const retryDelaySeconds = (attempt: number): number => Math.min(60, 0.2 * 2 ** Math.max(0, attempt - 1));
 
 export interface WorkerOpts { concurrency?: number; visibilitySeconds?: number; pollMs?: number }
 
@@ -149,7 +147,7 @@ export class LocalWorkerRuntime {
           await this.shared.queue.ack(d);
           return;
         }
-        await runTaskLoop({
+        const result = await runTaskLoop({
           store: deps.store, provider: deps.provider,
           runId: msg.runId, taskId, agent, input: spec.input, files: deps.files,
           sandbox: deps.sandbox?.forRun(msg.runId),
@@ -160,6 +158,7 @@ export class LocalWorkerRuntime {
           channel: run?.channel,
           runCreatedAt: run?.createdAt,
         });
+        if (result.status === "failed") console.warn(`toren worker: run ${msg.runId} (${msg.agent ?? "agent"}) task ${taskId} failed: ${result.error}`);
         await this.shared.queue.ack(d);
         // Nudge the orchestrator to absorb the terminal/parked state.
         await this.shared.queue.send("orchestrator", { kind: "tick", runId: msg.runId, agent: msg.agent, dedupeKey: `settle-${msg.runId}-${taskId}` });
@@ -178,17 +177,32 @@ export class LocalWorkerRuntime {
           await this.shared.queue.nack(d, { delaySeconds: 20 });
           return;
         }
+        if (e instanceof TaskDeferredError) {
+          // An early hint for a task still backing off: wait out the remainder quietly.
+          await this.shared.queue.nack(d, { delaySeconds: e.delaySeconds });
+          return;
+        }
         // An outside dependency failed (a provider, a tool, the network). The
         // retry is durability doing its job; the reason must not vanish into
         // it. Record it on the run so jobs/console answer "why is it stuck"
-        // while the retries continue; a later success clears it.
+        // while the retries continue (a later success clears it), and say it
+        // once in the log so a quiet container never hides a retry loop.
+        // The delay comes from the task's recorded attempt streak, never from
+        // this message's delivery count: the sweep mints a fresh hint every
+        // few seconds, so a per-message count resets and the backoff never grew
+        // (field report 2026-12-14: 198 retries at ~1.4s each).
+        const reason = e instanceof Error ? e.message : String(e);
+        const retry = e instanceof TaskRetryError ? e : null;
+        const attempt = retry ? retry.attempt : d.attempt;
+        const delaySeconds = retry ? retry.delaySeconds : retryDelaySeconds(d.attempt);
+        const where = msg.taskId ? `task ${msg.taskId} attempt ${attempt}` : `tick delivery ${d.attempt}`;
+        const cls = retry ? ` [${retry.failureClass}]` : "";
+        const wait = `retrying in ${delaySeconds.toFixed(1)}s`;
+        console.warn(`toren worker: run ${msg.runId} (${msg.agent ?? "agent"}) ${where} failed${cls}: ${reason}; ${wait}`);
         try {
-          const reason = e instanceof Error ? e.message : String(e);
-          await deps.store.updateRun(msg.runId, {
-            error: `${reason}${msg.taskId ? ` (task ${msg.taskId}, attempt ${d.attempt})` : ""}`,
-          });
+          await deps.store.updateRun(msg.runId, { error: `${reason} (${where}${retry ? `, ${retry.failureClass}` : ""}; ${wait})` });
         } catch { /* the store may be the thing that failed */ }
-        await this.shared.queue.nack(d, { delaySeconds: retryDelaySeconds(d.attempt) });
+        await this.shared.queue.nack(d, { delaySeconds });
       } catch {
         // Queue unreachable too: do nothing. The visibility timeout redelivers
         // the message; hints are never truth, so losing an ack costs a retry.

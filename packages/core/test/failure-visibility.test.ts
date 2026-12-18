@@ -7,7 +7,8 @@ import { PgLeases } from "../src/leases.js";
 import type { AgentSpec } from "../src/loop.js";
 import type { ModelProvider, ModelRequest, ModelResponse } from "../src/model.js";
 import { startRun, type TickDeps } from "../src/orchestrator.js";
-import { LocalWorkerRuntime, retryDelaySeconds } from "../src/worker.js";
+import { LocalWorkerRuntime } from "../src/worker.js";
+import { retryDelaySeconds } from "../src/failures.js";
 import type { WorkflowFn } from "../src/workflow.js";
 
 const pool = createPool();
@@ -40,11 +41,17 @@ beforeAll(async () => {
 });
 afterAll(async () => { await pool.end(); });
 
-test("retry delays back off exponentially and cap", () => {
-  expect(retryDelaySeconds(1)).toBeCloseTo(0.2);
-  expect(retryDelaySeconds(2)).toBeCloseTo(0.4);
-  expect(retryDelaySeconds(5)).toBeCloseTo(3.2);
-  expect(retryDelaySeconds(20)).toBe(60);
+test("retry delays back off exponentially with equal jitter, and cap at five minutes", () => {
+  const top = { random: () => 1 }, bottom = { random: () => 0 };
+  expect(retryDelaySeconds(1, top)).toBeCloseTo(0.2);
+  expect(retryDelaySeconds(1, bottom)).toBeCloseTo(0.1); // jitter never drops below half
+  expect(retryDelaySeconds(2, top)).toBeCloseTo(0.4);
+  expect(retryDelaySeconds(5, top)).toBeCloseTo(3.2);
+  expect(retryDelaySeconds(30, top)).toBe(300);
+  expect(retryDelaySeconds(30, bottom)).toBe(150);
+  // A provider's Retry-After wins, clamped to what SQS can delay.
+  expect(retryDelaySeconds(1, { retryAfterSeconds: 7 })).toBe(7);
+  expect(retryDelaySeconds(1, { retryAfterSeconds: 5000 })).toBe(900);
 });
 
 test("a failing dependency's error lands on the run while it retries, and clears when the run recovers", { timeout: 30_000 }, async () => {

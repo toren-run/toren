@@ -57,6 +57,20 @@ Just send a message: it continues your open conversation, or starts one. The bot
 | `/approve` / `/deny` | Answer a pending tool approval (optionally with a comment) |
 | `/end` | Close the open conversation |
 
+## Fresh conversations after silence
+
+A Telegram chat is one endless thread, and nobody types `/new`. Left alone, a September conversation is still open in December, and every turn sends months of context to the model. Set an idle limit per agent:
+
+```yaml
+telegram:
+  bot_token_env: CFO_BOT_TOKEN
+  session_max_idle_hours: 24
+```
+
+When a message arrives and the chat's conversation has been quiet for longer than that, the old session is closed and the message starts a fresh one. Inside the limit, the thread continues as before. The closed conversation stays in the event log and the console, so nothing is lost, it just stops riding along. The limit applies on dedicated bots and on the fleet bot alike, per agent. Unset means conversations never expire.
+
+If what you want is a changed instruction reaching an open conversation, rather than a shorter memory, that is a [prelude](../guides/sessions.md#a-prompt-that-changes-preludes).
+
 ## Approvals happen in the chat
 
 When the agent hits a gated tool (sandbox `bash` defaults to requiring approval), the bot sends the pending call into the conversation — tool name and arguments — and waits. Reply `/approve` or `/deny`, with an optional comment the agent will see. The run parks at zero compute while it waits, and the approval is recorded in the event log like everything else, so a resumed run never re-asks. No more choosing between sandboxes and `approval: never` on this channel.
