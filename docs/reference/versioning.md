@@ -26,7 +26,7 @@ A run that is mid-flight when you deploy resumes under the new code and replays 
 
 ## How to upgrade, per tier
 
-- **Local / npm:** the scaffold pins `"toren-run": "^0.1.0"`, so `npm update` picks up patches and minors; restart `toren dev`.
+- **Local / npm:** the scaffold pins `"toren-run": "^0.2.0"`, so `npm update` picks up patches; restart `toren dev`. Below 1.0 a caret range stops at the minor, so moving to the next minor is a deliberate edit of the range (`^0.2.0` → `^0.3.0`) after reading its release notes.
 - **Docker Compose:** pull or rebuild the image, `docker compose up -d`. The new worker migrates the schema on boot.
 - **AWS:** the documented promote pattern: build the image once with an immutable git-SHA tag, pin that tag in tfvars, `toren deploy-aws`. Never point production at `:latest`.
 

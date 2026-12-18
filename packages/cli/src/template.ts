@@ -9,8 +9,8 @@ export const TEMPLATE_FILES = (name: string): Record<string, string> => ({
     "run": "toren run ."
   },
   "dependencies": {
-    "toren-run": "^0.1.0",
-    "@toren-run/core": "^0.1.0",
+    "toren-run": "^0.2.0",
+    "@toren-run/core": "^0.2.0",
     "zod": "^3.23.0"
   }
 }

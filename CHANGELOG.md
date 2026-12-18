@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 — 2026-12-18
 
 - **Failed attempts explain themselves.** Every attempt that throws records `TaskAttemptFailed` (error, failure class, HTTP status, provider requests sent, the model call in flight, next retry time) and writes one warning line in the worker log. A resumed attempt that re-sends an open model call records `LlmCallReissued`, so the log counts every provider hit. `toren jobs show` adds a failed-attempts line, and `toren jobs tail` renders the new events. Previously a retry loop left no event and no log line, and its reason was overwritten (field report 2026-12-14: 198 silent retries in five minutes).
 - **The give-up error keeps the reason:** `gave up after N attempts (limits.maxAttemptsPerTask); last failure: <reason>`. While a task retries, the run's error now keeps the latest reason. Previously every orchestrator tick cleared it, so it was visible for about five seconds.
@@ -11,6 +11,7 @@
 - `GET /runs/:id` usage adds `failedAttempts`, `failedProviderCalls`, and `lastFailure`.
 - **Preludes:** `prelude: <tool>` in agent.yaml names a tool the runtime calls at the start of every turn. Its result is appended to that turn's system prompt and recorded by value (`PreludeResolved`), so an edited document (a persona, a policy) reaches a running session on its next message without closing it, and replay stays exact. Turns recorded before a prelude was configured replay unchanged. Agents that use it should not be rolled back to an older version mid-conversation, since older workers ignore the event and re-pay the turn.
 - **Idle Telegram sessions end themselves:** `telegram.session_max_idle_hours` in agent.yaml closes a chat's conversation when the next message arrives after that much silence, and starts a fresh one. Works on dedicated bots and the fleet bot. Unset means conversations never expire.
+- New projects from `toren init` pin `^0.2.0`. Existing projects on `^0.1.x` ranges stay on 0.1.x until the range is edited: below 1.0, a caret range never crosses a minor.
 
 ## 0.1.22 — 2026-12-01
 
